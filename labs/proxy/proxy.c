@@ -3,9 +3,156 @@
 /* Recommended max cache and object sizes */
 #define MAX_CACHE_SIZE 1049000
 #define MAX_OBJECT_SIZE 102400
+#define MAX_ENTRIES_SIZE 512
 
 /* You won't lose style points for including this long line in your code */
 static const char *user_agent_hdr = "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:10.0.3) Gecko/20120305 Firefox/10.0.3\r\n";
+
+/* Linux 时钟接口 */
+static uint64_t now_ns()
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000LL + (uint64_t)ts.tv_nsec;
+}
+
+/* 缓存(读者-写者) */
+typedef struct {
+  char *key; // uri
+  char *buf; // 缓存服务器响应
+  uint64_t last_used;
+  size_t sz;
+} Entry;
+
+typedef struct {
+  Entry entries[MAX_ENTRIES_SIZE];
+  size_t cache_size;
+  sem_t w;     // 控制对访问共享对象的临界区的访问
+  sem_t mutex; // 保护对共享变量 readcnt 的访问
+  int readcnt; // 统计当前在临界区中的读者数量
+} Cache;
+
+Cache cache;
+
+void cache_init()
+{
+  cache.cache_size = 0;
+  Sem_init(&cache.w, 0, 1);
+  Sem_init(&cache.mutex, 0, 1);
+  cache.readcnt = 0;
+}
+
+// 移除最近最少使用(LRU)的 entry，必须持有 w 锁
+static void cache_pop()
+{
+  Entry *e;
+  int idx = -1;  // 最近最少使用的 entry 的下标
+  uint64_t tick;
+  for (int i = 0; i < MAX_ENTRIES_SIZE; i++) {
+    e = &cache.entries[i];
+    if (e->key  && (idx == -1 || e->last_used < tick)) {
+      idx = i;
+      tick = e->last_used;
+    }
+  }
+
+  if (idx == -1) {
+    fprintf(stderr, "cache_pop: cache is empty\n");
+    return;
+  }
+
+  e = &cache.entries[idx];
+  if (e->key)
+    Free(e->key);
+  if (e->buf)
+    Free(e->buf);
+  e->key = e->buf = NULL;
+  e->last_used = 0;
+  cache.cache_size -= e->sz; // 持有 w 锁，可以更新 cache 的字段
+  e->sz = 0;
+}
+
+void cache_push(Entry *entry)
+{
+  if (!entry || !entry->key || !entry->buf) {
+    fprintf(stderr, "cache_push: invalid params\n");
+    return;
+  }
+  if (entry->sz == 0 || entry->sz > MAX_OBJECT_SIZE) {
+    fprintf(stderr, "chache_push: invalid entry size\n");
+    return;
+  }
+  
+  P(&cache.w);
+
+  while (cache.cache_size + entry->sz > MAX_CACHE_SIZE)
+    cache_pop();
+
+  // 遍历 entries 数组找到第一个空闲的槽，并插入
+  // 如果槽已经满了，按 LRU 驱逐，重新找
+  int i;
+  for (i = 0; i <= MAX_ENTRIES_SIZE; i++) {
+    if (i == MAX_ENTRIES_SIZE) {
+      cache_pop();
+      i = -1;
+    } else if (cache.entries[i].key == NULL) {
+      break;
+    }
+  }
+  
+  // 持有 w 锁，可以直接更改 cache 的字段(此时没有任何读者)
+  cache.cache_size += entry->sz;
+
+  cache.entries[i].key = Malloc(strlen(entry->key)+1);
+  cache.entries[i].buf = Malloc(entry->sz);
+  memcpy(cache.entries[i].key, entry->key, strlen(entry->key)+1);
+  memcpy(cache.entries[i].buf, entry->buf, entry->sz);
+
+  cache.entries[i].last_used = now_ns();
+
+  V(&cache.w);
+}
+
+// 成功返回 0，否则返回 -1
+// cache_find 内部动态分配内存
+int cache_find(char *key, char **bufp, size_t* sz)
+{
+  if (!key || !bufp || !sz) {
+    fprintf(stderr, "cache_find: invalid params\n");
+    return -1;
+  }
+
+  P(&cache.mutex);
+  if (++cache.readcnt == 1)
+    P(&cache.w);
+  V(&cache.mutex);
+  
+  // 线性查找；将内容拷贝，而不是拷贝指针(读取数据需要有锁)
+  int i;
+  for (i = 0; i < MAX_ENTRIES_SIZE; i++) {
+    if (cache.entries[i].key && strcmp(cache.entries[i].key, key) == 0) {
+      *sz = cache.entries[i].sz;
+      *bufp = Malloc(*sz);
+      memcpy(*bufp, cache.entries[i].buf, *sz);
+
+      P(&cache.mutex);
+      cache.entries[i].last_used = now_ns();
+      V(&cache.mutex);
+      break;
+    }
+  }
+
+  P(&cache.mutex);
+  if (--cache.readcnt == 0)
+    V(&cache.w);
+  V(&cache.mutex);
+
+  if (i == MAX_ENTRIES_SIZE)
+    return -1;
+
+  return 0;
+}
+
 
 /* 函数签名 */
 void *handler(void *);
@@ -29,6 +176,7 @@ int main(int argc, char **argv)
 	}
 
   listenfd = Open_listenfd(argv[1]);
+  cache_init();
 
   Signal(SIGPIPE, SIG_IGN);
   while (1) {
