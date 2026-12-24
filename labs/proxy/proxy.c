@@ -79,7 +79,7 @@ void cache_push(Entry *entry)
     return;
   }
   if (entry->sz == 0 || entry->sz > MAX_OBJECT_SIZE) {
-    fprintf(stderr, "chache_push: invalid entry size\n");
+    fprintf(stderr, "cache_push: invalid entry size\n");
     return;
   }
   
@@ -107,6 +107,7 @@ void cache_push(Entry *entry)
   cache.entries[i].buf = Malloc(entry->sz);
   memcpy(cache.entries[i].key, entry->key, strlen(entry->key)+1);
   memcpy(cache.entries[i].buf, entry->buf, entry->sz);
+  cache.entries[i].sz = entry->sz;
 
   cache.entries[i].last_used = now_ns();
 
@@ -159,7 +160,7 @@ void *handler(void *);
 void doit(int);
 int parse_uri(char *, char *, char *, char *);
 void forward_requesthdrs(rio_t*, int, char *);
-void forward_response(int, int);
+void forward_response(int, int, char *);
 
 
 int main(int argc, char **argv)
@@ -208,13 +209,30 @@ void doit(int connfd)
   Rio_readinitb(&rio, connfd);
 
   // 读取请求行
-  if (!Rio_readlineb(&rio, buf, MAXLINE))
+  if (!Rio_readlineb(&rio, buf, MAXLINE)) {
+    Close(connfd);
     return;
+  }
   sscanf(buf, "%s %s %s", method, uri, version);
 
   // 解析 uri 并向服务器发送连接请求
-  if (parse_uri(uri, hostname, port, path) < 0)
+  if (parse_uri(uri, hostname, port, path) < 0) {
+    Close(connfd);
     return;
+  }
+
+  // 缓存命中
+  char *response;
+  size_t sz;
+  if (cache_find(uri, &response, &sz) == 0) {
+    Rio_writen(connfd, response, sz);
+    if (response)
+      Free(response);
+    Close(connfd);
+    return;
+  }
+
+  // 缓存未命中
   servfd = Open_clientfd(hostname, port);
 
   // 发送请求行到服务器
@@ -225,7 +243,7 @@ void doit(int connfd)
   forward_requesthdrs(&rio, servfd, hostname);
   
   // 转发服务器响应到客户端
-  forward_response(connfd, servfd);
+  forward_response(connfd, servfd, uri);
 
   Close(connfd);
   Close(servfd);
@@ -236,19 +254,23 @@ void doit(int connfd)
 int parse_uri(char *uri, char *hostname, char *port, char *path)
 {
   char *ptr;
+  
+  int sz = strlen(uri)+1;
+  char uri_bak[sz];
+  memcpy(uri_bak, uri, sz);
 
-  if (strncmp(uri, "http://", 7))
+  if (strncmp(uri_bak, "http://", 7))
     return -1;
 
   // 路径名
   *path = '/';
-  if ((ptr = strchr(uri+7, '/'))) {
+  if ((ptr = strchr(uri_bak+7, '/'))) {
     strncpy(path+1, ptr+1, MAXLINE-1);
     *ptr = '\0';
   }
 
   // 端口号
-  if ((ptr = strchr(uri+7, ':'))) {
+  if ((ptr = strchr(uri_bak+7, ':'))) {
     strncpy(port, ptr+1, MAXLINE);
     *ptr = '\0';
   } else {
@@ -257,7 +279,7 @@ int parse_uri(char *uri, char *hostname, char *port, char *path)
   }
 
   // 域名
-  strncpy(hostname, uri+7, MAXLINE);
+  strncpy(hostname, uri_bak+7, MAXLINE);
   
   return 0;
 }
@@ -268,7 +290,8 @@ void forward_requesthdrs(rio_t *client_rp, int servfd, char *hostname)
   char buf[MAXLINE];
 
   for (;;) {
-    Rio_readlineb(client_rp, buf, MAXLINE);
+    if(!Rio_readlineb(client_rp, buf, MAXLINE))
+      break;
     if (!strcmp(buf, "\r\n"))
       break;
     Rio_writen(servfd, buf, strlen(buf));
@@ -292,13 +315,33 @@ void forward_requesthdrs(rio_t *client_rp, int servfd, char *hostname)
 }
 
 /* 转发服务端的响应到客户端 */
-void forward_response(int connfd, int servfd)
+void forward_response(int connfd, int servfd, char *key)
 {
-  char buf[MAXLINE]; 
+  char buf[MAXLINE], *response, *ptr; 
   rio_t serv_rio;
+  int n, sz = 0; 
 
+  response = Malloc(MAX_OBJECT_SIZE);
+  ptr = response;
   Rio_readinitb(&serv_rio, servfd);
-  int n;
-  while ((n = Rio_readnb(&serv_rio ,buf, MAXLINE)) != 0)
+  while ((n = Rio_readnb(&serv_rio ,buf, MAXLINE)) != 0) {
     Rio_writen(connfd, buf, n);
+    if (sz + n <= MAX_OBJECT_SIZE)
+      memcpy(ptr, buf, n);
+    sz += n;
+    ptr += n;
+  }
+
+  // 将服务器响应写入缓存
+  Entry entry;
+  entry.key = Malloc(strlen(key)+1);
+  entry.buf = Malloc(sz);
+  memcpy(entry.key, key, strlen(key)+1);
+  memcpy(entry.buf, response, sz);
+  entry.sz = sz;
+  cache_push(&entry);
+  
+  Free(entry.key);
+  Free(entry.buf);
+  Free(response);
 }
