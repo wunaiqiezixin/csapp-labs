@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+const size_t MAXLINE = 1024;
 const int m = 64;
 
 static void err_die(const char *msg) {
@@ -107,18 +108,21 @@ static void pop(int i)
 }
 
 // 向高速缓存插入一行
-void push(uint64_t addr)
+// 返回驱逐的次数
+int push(uint64_t addr)
 {
   uint64_t tag;
-  int s = cache.s, b = cache.b;
+  int s = cache.s, b = cache.b, rc = 0;
   parse_addr(addr, &tag, &s, &b);
 
   // 向后寻找第一个 valid=0 的节点插入
   CacheLine *line = cache.buckets[s]->next;
   for (;;) {
     // 没有空闲的行，进行驱逐
-    if (line == cache.buckets[s])
+    if (line == cache.buckets[s]) {
       pop(s);
+      rc++;
+    }
     // 成功找到空闲的行
     else if (line->valid == 0) {
       line->valid = 1;
@@ -136,6 +140,8 @@ void push(uint64_t addr)
     
     line = line->next;
   }
+
+  return rc;
 }
 
 // 访问，成功返回 0，否则返回 -1
@@ -163,4 +169,94 @@ int lookup(uint64_t addr)
   return -1;
 }
 
+int hits = 0, misses = 0, evictions = 0;
 
+// 辅助函数
+static void Access(uint64_t addr, const int verbose)
+{
+  int rc = 0;
+  if (lookup(addr) == 0) {
+    hits++;
+    if (verbose)
+      printf(" hit");
+  } else {
+    misses++;
+    if (verbose)
+      printf(" miss");
+    rc = push(addr);
+  }
+  evictions += rc;
+  while (verbose && rc--)
+    printf(" eviction");
+}
+
+
+int main(int argc, char **argv)
+{
+  int s = -1, E = -1, b = -1;
+  int verbose = 0;
+  const char *t = NULL;
+
+  int opt;
+  while ((opt = getopt(argc, argv, ":s:E:b:t:vh")) != -1) {
+    switch (opt) {
+    case 's':
+      s = atoi(optarg);
+      break;
+    case 'E':
+      E = atoi(optarg);
+      break;
+    case 'b':
+      b = atoi(optarg);
+      break;
+    case 't':
+      t = optarg;
+      break;
+    case 'v':
+      verbose = 1;
+      break;
+    case 'h':
+      exit(0);
+    case '?':
+      exit(1);
+    case ':':
+      exit(1);
+    }
+  }
+
+  if (s == -1 || E == -1 || b == -1 || t == NULL)
+    err_die("Missing required command line argument");
+
+  init(s, E, b);
+
+  char op;
+  unsigned long long addr;
+  int sz;
+
+  FILE *file = fopen(t, "r");
+  if (file == NULL)
+    err_die("fopen failed");
+
+  char buf[MAXLINE];
+  while (fgets(buf, MAXLINE, file)) {
+    if (sscanf(buf, " %c %llx,%d", &op, &addr, &sz) != 3 || op == 'I')
+      continue;
+    if (verbose)
+      printf("%c %llx,%d", op, addr, sz);
+
+    if (op == 'L' || op == 'S') {
+      Access((uint64_t)addr, verbose);
+    } else if (op == 'M') {
+      Access((uint64_t)addr, verbose);
+      Access((uint64_t)addr, verbose);
+    }
+
+    if (verbose)
+      printf("\n");
+  }
+
+  printSummary(hits, misses, evictions);
+
+  fclose(file);
+  return 0;
+}
